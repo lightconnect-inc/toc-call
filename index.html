@@ -10,7 +10,8 @@
 window.CALL_CONFIG = {
   SUPABASE_URL: "https://upcwicxqzbpfqpbxlvqr.supabase.co",   // Supabase の Project URL（既存の架電システムと同じ）
   SUPABASE_ANON_KEY: "sb_publishable__csxZu3kWSQbTpGEAKxrZQ_koVuMuTk",   // Supabase の Publishable key（既存と同じ）
-  COMPANY_NAME: "合同会社lightconnect"            // 名乗りトークに出る会社名
+  COMPANY_NAME: "合同会社lightconnect",           // 名乗りトークに出る会社名
+  GOOGLE_CLIENT_ID: "627669552190-sr0j36jsg8ebuqsc5le82qjcc1fkp2sf.apps.googleusercontent.com"  // Googleカレンダー連携（既存の架電システムと同じ）
 };
 </script>
 <style>
@@ -129,6 +130,7 @@ header.top{background:#141b28;color:#fff;padding:10px 20px;display:flex;flex-wra
     </nav>
     <button class="userbtn" id="userBtn"><b id="uName"></b><span id="uSub"></span></button>
     <div class="menu hide" id="menu">
+      <button data-m="cal">Googleカレンダー連携</button>
       <button data-m="notify">かけ直しの時間に通知する</button>
       <button data-m="script">名乗りトークを編集</button>
       <button data-m="out">ログアウト</button>
@@ -393,6 +395,7 @@ $('menu').addEventListener('click', async e => {
   const m = e.target.closest('[data-m]'); if (!m) return; $('menu').classList.add('hide');
   if (m.dataset.m === 'out') { if (LEAD) await rpc('toc_release', { p_lead: LEAD.id }).catch(() => {}); await sb.auth.signOut(); location.reload(); }
   if (m.dataset.m === 'notify') askNotify();
+  if (m.dataset.m === 'cal') calSetup();
   if (m.dataset.m === 'script') editScript();
 });
 
@@ -448,6 +451,72 @@ function editScript() {
 }
 $('scriptEdit').onclick = editScript;
 
+
+/* ================= Googleカレンダー連携 ================= */
+// 「忙しい」「家族対応」「見込」「アポ」で日時を入れると、自分のGoogleカレンダーに予定を登録します。
+const FOLLOW = new Set(['忙しい', '家族対応', '見込', 'アポ']);
+let CAL_TOKEN = null, CAL_EXP = 0;
+const enc = encodeURIComponent;
+const calEnabled = () => !!CFG.GOOGLE_CLIENT_ID && LS.get('toc_cal_on_' + (ME && ME.id), false);
+function loadGis() { return new Promise((res, rej) => { if (window.google && google.accounts) return res();
+  const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.onload = res; s.onerror = rej; document.head.appendChild(s); }); }
+async function getToken(interactive) {
+  if (CAL_TOKEN && Date.now() < CAL_EXP - 60000) return CAL_TOKEN;
+  if (!interactive) return null;
+  await loadGis();
+  return new Promise((res, rej) => {
+    const tc = google.accounts.oauth2.initTokenClient({ client_id: CFG.GOOGLE_CLIENT_ID, scope: 'https://www.googleapis.com/auth/calendar.events',
+      callback: r => { if (r.error) return rej(new Error(r.error)); CAL_TOKEN = r.access_token; CAL_EXP = Date.now() + (r.expires_in || 3600) * 1000; res(CAL_TOKEN); } });
+    tc.requestAccessToken({ prompt: LS.get('toc_cal_consented_' + ME.id, false) ? '' : 'consent' });
+  });
+}
+// ボタンを押したタイミングで連携をつないでおく（Googleの画面がブロックされないように）
+function calWarm() { if (calEnabled() && !(CAL_TOKEN && Date.now() < CAL_EXP - 60000)) getToken(true).catch(() => {}); }
+function calSetup() {
+  const on = calEnabled();
+  openSheet(sheetHead('Googleカレンダー連携') + '<p style="line-height:1.7;font-size:14px">「忙しい」「家族対応」「見込」「アポ」で日時を入れて保存すると、<b>自分のGoogleカレンダーに予定が自動で入ります</b>（10分前に通知）。日時を変えると予定も動き、成約・NGなどで終わると予定は消えます。<br><br>最初に1回だけ、Googleアカウントの許可が必要です。連携は1時間ごとに切れますが、「次の人へ」や「電話する」を押すと自動でつなぎ直します。</p>'
+    + '<p class="muted" style="font-size:12px;line-height:1.6">予定には、お客様の名前・電話番号・メモが入ります。会社から使ってよいと言われたGoogleアカウントで連携してください。</p>'
+    + '<button class="btn green" id="calOn">' + (on ? 'つなぎ直す' : 'Googleアカウントと連携する') + '</button> ' + (on ? '<button class="btn sub" id="calOff">連携をやめる</button>' : ''));
+  $('calOn').onclick = async () => { try { await getToken(true); LS.set('toc_cal_on_' + ME.id, true); LS.set('toc_cal_consented_' + ME.id, true); toast('Googleカレンダーと連携しました'); closeSheet(); } catch (e) { toast('連携できませんでした：' + e.message); } };
+  if ($('calOff')) $('calOff').onclick = () => { LS.set('toc_cal_on_' + ME.id, false); CAL_TOKEN = null; toast('連携をやめました'); closeSheet(); };
+}
+const calTitle = d => (d.status === 'アポ' ? '【アポ】' : d.status === '見込' ? '【見込】' : '【かけ直し】') + (d.name || '');
+const calDesc = d => 'TEL: ' + fmtTel(d.phone) + '\n状態: ' + (d.status || '') + (d.temp ? '（温度感 ' + d.temp + '）' : '')
+  + ((d.products || []).length ? '\n商材: ' + d.products.join('・') : '') + (d.decision ? '\n決める人: ' + d.decision : '')
+  + '\nメモ: ' + (d.note || '') + '\n\n架電リスト: ' + location.origin + location.pathname + '#follow';
+function calTemplateUrl(d) {
+  const s = new Date(d.next_call_at), e = new Date(s.getTime() + (d.status === 'アポ' ? 60 : 15) * 60000);
+  const g = x => x.getFullYear() + pad(x.getMonth() + 1) + pad(x.getDate()) + 'T' + pad(x.getHours()) + pad(x.getMinutes()) + '00';
+  return 'https://calendar.google.com/calendar/render?action=TEMPLATE&text=' + enc(calTitle(d)) + '&dates=' + g(s) + '/' + g(e) + '&details=' + enc(calDesc(d)) + '&location=' + enc(d.address || '') + '&ctz=Asia/Tokyo';
+}
+// d = 保存後のリード（toc_record などが返す行）。interactive = ボタンを押して呼んだとき
+async function calSync(d, interactive) {
+  if (!d) return;
+  const want = FOLLOW.has(d.status) && d.next_call_at && d.owner === ME.id;
+  const mine = d.cal_event_id && d.cal_user === ME.id;
+  if (!want) {   // 日時がなくなった・終わった → 自分が登録した予定を消す
+    if (mine && calEnabled()) { const tk = await getToken(false);
+      if (tk) { await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events/' + enc(d.cal_event_id), { method: 'DELETE', headers: { Authorization: 'Bearer ' + tk } }).catch(() => {});
+        await rpc('toc_set_cal_event', { p_lead: d.id, p_event: null }).catch(() => {}); } }
+    return;
+  }
+  if (!calEnabled()) { if (interactive) window.open(calTemplateUrl(d), '_blank', 'noopener'); return; }
+  let tk; try { tk = await getToken(interactive); } catch (e) { toast('Googleの許可が取れませんでした'); return; }
+  if (!tk) { toast('カレンダー連携が切れています。「かけ直し・見込」の「カレンダー」ボタンで登録できます', 4000); return; }
+  const start = new Date(d.next_call_at), end = new Date(start.getTime() + (d.status === 'アポ' ? 60 : 15) * 60000);
+  const body = { summary: calTitle(d), description: calDesc(d), location: d.address || '',
+    start: { dateTime: start.toISOString(), timeZone: 'Asia/Tokyo' }, end: { dateTime: end.toISOString(), timeZone: 'Asia/Tokyo' },
+    reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 10 }] } };
+  const base = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
+  const send = (url, method) => fetch(url, { method, headers: { Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
+  let res = await send(mine ? base + '/' + enc(d.cal_event_id) : base, mine ? 'PATCH' : 'POST');
+  if (res && (res.status === 404 || res.status === 410) && mine) res = await send(base, 'POST');
+  if (!res || !res.ok) { toast('カレンダーに登録できませんでした'); return; }
+  const ev = await res.json();
+  if (ev.id !== d.cal_event_id) await rpc('toc_set_cal_event', { p_lead: d.id, p_event: ev.id }).catch(() => {});
+  toast('Googleカレンダーに登録しました（' + whenText(d.next_call_at) + '）');
+}
+
 /* ================= 架電 ================= */
 $('rBtns').innerHTML = RESULTS.map(r => '<button type="button" class="rbtn" data-r="' + r.v + '" style="color:' + r.c + ';border-color:' + r.c + '33">' + r.v + '<small>' + r.s + '</small></button>').join('');
 $('tempChips').innerHTML = [['A', 'A 前向き'], ['B', 'B 検討中'], ['C', 'C 様子見']].map(([v, l]) => '<button type="button" class="chip" data-temp="' + v + '">' + l + '</button>').join('');
@@ -459,7 +528,7 @@ function quickTimes() {
   return opts.filter(([, d]) => d > now && d.getHours() >= 9 && (d.getHours() < 20 || (d.getHours() === 20 && d.getMinutes() === 0)));
 }
 
-$('nextBtn').onclick = () => nextLead();
+$('nextBtn').onclick = () => { calWarm(); nextLead(); };
 async function nextLead() {
   if (!CUR) { toast('使えるリストがありません'); return; }
   $('nextBtn').disabled = true;
@@ -552,7 +621,8 @@ $('saveBtn').onclick = async () => {
   if (PICK === '再勧誘禁止' && !confirm('この番号は全リストで今後電話できなくなります。よろしいですか？')) return;
   $('saveBtn').disabled = true;
   try {
-    await rpc('toc_record', {
+    const before = LEAD;
+    const upd = await rpc('toc_record', {
       p_lead: LEAD.id, p_result: PICK, p_next: next, p_temp: r.temp ? temp.temp : null,
       p_products: prods, p_note: $('fNote').value.trim() || null,
       p_housing: r.detail ? (on('houseChips')[0] || null) : null,
@@ -560,6 +630,7 @@ $('saveBtn').onclick = async () => {
       p_best_time: r.detail ? (on('bestChips').join('・') || null) : null
     });
     toast(PICK + 'で保存しました' + (next ? '（' + whenText(next) + '）' : ''));
+    if (upd && (FOLLOW.has(PICK) || (before && before.cal_event_id))) calSync(upd, false);
     LEAD = null;
     if ($('autoNext').checked) await nextLead(); else { showCall(); refreshCounts(); }
   } catch (e) { $('fErr').textContent = e.message; $('saveBtn').disabled = false; }
@@ -603,16 +674,18 @@ async function renderFollow() {
     a.map(l => '<div class="lrow"><div class="t' + (l.next_call_at && new Date(l.next_call_at) < now ? ' over' : '') + '">' + esc(l.next_call_at ? whenText(l.next_call_at) : '—') + '</div>' +
       '<div><div class="nm">' + esc(l.name || '（名前なし）') + ' ' + statusPill(l.status) + ' ' + tempPill(l.temp) + (owner ? '' : ' <span class="tag">' + esc(mname(l.owner)) + '</span>') + '</div>' +
       '<div class="sub">' + esc([(l.products || []).join('・'), l.note].filter(Boolean).join(' ／ ') || fmtTel(l.phone)) + '</div></div>' +
-      '<div class="act" style="display:flex;gap:6px;justify-content:flex-end"><button class="btn green sm" data-open="' + l.id + '">電話する</button><button class="btn sub sm" data-resch="' + l.id + '">日時変更</button>' + (viewAll() ? '<button class="btn sub sm" data-reas="' + l.id + '">担当</button>' : '') + '</div></div>').join('') + '</div>').join('');
+      '<div class="act" style="display:flex;gap:6px;justify-content:flex-end"><button class="btn green sm" data-open="' + l.id + '">電話する</button><button class="btn sub sm" data-resch="' + l.id + '">日時変更</button>' + (l.owner === ME.id && l.next_call_at ? '<button class="btn sub sm" data-cal="' + l.id + '">カレンダー</button>' : '') + (viewAll() ? '<button class="btn sub sm" data-reas="' + l.id + '">担当</button>' : '') + '</div></div>').join('') + '</div>').join('');
 }
 $('followList').addEventListener('click', async e => {
-  const o = e.target.closest('[data-open]'); if (o) { openLead(+o.dataset.open); return; }
+  const o = e.target.closest('[data-open]'); if (o) { calWarm(); openLead(+o.dataset.open); return; }
+  const cb = e.target.closest('[data-cal]');
+  if (cb) { const { data } = await sb.from('toc_leads').select('*').eq('id', +cb.dataset.cal).maybeSingle(); if (data) calSync(data, true); return; }
   const rs = e.target.closest('[data-resch]');
   if (rs) {
     const id = +rs.dataset.resch;
     openSheet(sheetHead('かけ直しの日時を変更') + '<div class="chips" id="rsQ" style="margin-bottom:8px">' + quickTimes().map(([l, d]) => '<button type="button" class="chip" data-q="' + d.toISOString() + '">' + l + '</button>').join('') + '</div><input type="datetime-local" id="rsT" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:10px;font-size:16px"><button class="btn" id="rsGo" style="margin-top:12px;width:100%">変更する</button>');
     $('rsQ').onclick = ev => { const c = ev.target.closest('[data-q]'); if (c) $('rsT').value = toLocalInput(new Date(c.dataset.q)); };
-    $('rsGo').onclick = async () => { if (!$('rsT').value) return; try { await rpc('toc_reschedule', { p_lead: id, p_next: new Date($('rsT').value).toISOString() }); closeSheet(); toast('変更しました'); renderFollow(); refreshCounts(); } catch (err) { toast(err.message); } };
+    $('rsGo').onclick = async () => { if (!$('rsT').value) return; try { const upd = await rpc('toc_reschedule', { p_lead: id, p_next: new Date($('rsT').value).toISOString() }); closeSheet(); calSync(upd, true); toast('変更しました'); renderFollow(); refreshCounts(); } catch (err) { toast(err.message); } };
     return;
   }
   const ra = e.target.closest('[data-reas]');
